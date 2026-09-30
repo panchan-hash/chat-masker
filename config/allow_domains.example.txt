@@ -1,0 +1,3 @@
+# ここに書いたドメインのURLはマスクせずに残します（1行に1ドメイン）
+# サブドメインも対象になります（example.com と書けば www.example.com も残る）
+example.com
