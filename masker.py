@@ -15,6 +15,7 @@ BASE = Path(__file__).parent
 NAMES_CSV = BASE / "config" / "names.csv"
 KEYWORDS_CSV = BASE / "config" / "keywords.csv"
 ALLOW_DOMAINS = BASE / "config" / "allow_domains.txt"
+MASK_DOMAINS = BASE / "config" / "mask_domains.txt"
 MAPPING_JSON =BASE / "mapping" / "mapping.json"
 
 MASK = "●●"
@@ -25,6 +26,12 @@ HONORIFICS = ["さん", "様", "さま", "くん", "君", "ちゃん", "氏", "�
 
 def read_text(path):
     data = Path(path).read_bytes()
+    # メモ帳の「UTF-16 LE / BE」保存（BOM付き）
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return data.decode("utf-16")
+    # BOMなしUTF-16（半角文字の間に 0x00 が大量に入る）
+    if data and data.count(0) > len(data) // 4:
+        return data.decode("utf-16-le" if data[1:2] == b"\x00" else "utf-16-be", errors="replace")
     for enc in ("utf-8-sig", "cp932"):
         try:
             return data.decode(enc)
@@ -95,7 +102,7 @@ class Codebook:
         if preferred and preferred not in table.values():
             table[canon] = preferred
             return preferred
-        base = preferred or "P"
+        base = preferred or "人物"   # P+数字は社内のPC名(P161等)と衝突するため使わない
         n = 2 if preferred else 1
         while f"{base}{n}" in table.values():
             n += 1
@@ -104,10 +111,19 @@ class Codebook:
 
 # ── 検出ルール ─────────────────────────────────────────
 
-PW_KEYWORDS = r"(?:パスワード|パスコード|暗証番号|password|passwd|pass|pwd|pw|PIN|ログインID|ユーザーID|ユーザID|アカウントID)"
+# 英単語の途中（例: Y3WPW の PW）は目印にしない
+PW_KEYWORDS = r"(?<![A-Za-z0-9])(?:パスワード|パスコード|暗証番号|password|passwd|pass|pwd|pw|PIN)(?![A-Za-z])"
 RE_PASSWORD = re.compile(
     PW_KEYWORDS + r"(?P<sep>\s*(?:は|が|を|：|:|=|＝)?\s*[「『\"'`]?)(?P<val>[!-~]{3,})",
     re.IGNORECASE)
+# ライセンスキー: ABCDE-12345-FGH6J-KLMNP のように英大文字と数字のブロックが3つ以上
+RE_LICENSE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{4,6}(?:-[A-Z0-9]{4,6}){2,}(?![A-Za-z0-9])")
+# ログインID: 「IDはyamada」「ユーザー名: staff」→ ID1（本文中の同じ値も同じ記号に）
+RE_LOGIN_ID = re.compile(
+    r"(?<![A-Za-z0-9])(?:ログインID|ユーザーID|ユーザID|アカウントID|ID|ＩＤ|ユーザー名|ユーザ名|アカウント名)"
+    r"(?P<sep>\s*(?:は|が|：|:|=|＝)\s*[「『\"'`]?)(?P<val>[A-Za-z0-9._@\-]{2,})(?![A-Za-z0-9._@\-])")
+# アカウント名: 「example.tanakaさん」のように英数字に敬称が付くもの → ACCT1
+RE_ACCOUNT = re.compile(r"(?<![A-Za-z0-9._@\-/])([A-Za-z][A-Za-z0-9._\-]{2,})(?=[ 　]?(?:さん|様|氏))")
 RE_TOKENS = [
     re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"),            # OpenAI / Anthropic 等
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),         # GitHub
@@ -196,10 +212,10 @@ def trim_hinban(text):
     return RE_HINBAN.sub(r"\1", text)
 
 
-def load_allow_domains():
-    if not ALLOW_DOMAINS.exists():
+def load_allow_domains(path=ALLOW_DOMAINS):
+    if not path.exists():
         return []
-    lines = ALLOW_DOMAINS.read_text(encoding="utf-8-sig").splitlines()
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
     return [l.strip().lower() for l in lines if l.strip() and not l.strip().startswith("#")]
 
 
@@ -303,6 +319,7 @@ class Masker:
         text = RE_CW_ROOM_URL.sub(lambda m: self._hold("ルームURL", m.group(0), cb.get("room", m.group(0), "ROOM_URL")), text)
 
         # 2) パスワード・トークン（元に戻さないので置換表に残さない）
+        text = RE_LICENSE.sub(lambda m: self._hold("ライセンスキー", m.group(0), MASK), text)
         text = RE_PASSWORD.sub(lambda m: m.group(0)[:m.start("val") - m.start()] + self._hold("パスワード", m.group("val"), MASK), text)
         for rx in RE_TOKENS:
             text = rx.sub(lambda m: self._hold("トークン", m.group(0), MASK), text)
@@ -310,17 +327,31 @@ class Masker:
         # 3) 連絡先など
         text = RE_EMAIL.sub(lambda m: self._hold("メール", m.group(0), cb.get("email", m.group(0), "user", "{p}{n}@example.com")), text)
         allowed = load_allow_domains()
+        # 伏せるドメイン: example.co.jp → DOMAIN1（www.example.co.jp1 のような後続数字も許容）
+        domains = [(re.compile(r"(?<![A-Za-z0-9\-])" + re.escape(d) + r"(?![A-Za-z\-]|\.[A-Za-z])", re.IGNORECASE),
+                    cb.get("domain", d, "DOMAIN")) for d in load_allow_domains(MASK_DOMAINS)]
 
         def url(m):
             u = m.group(0)
             if url_allowed(u, allowed):
-                # 残すURLでも、中に含まれる名前（例: kitazaki）は置き換える
+                # 残すURLでも、伏せるドメインと中に含まれる名前（例: yamada）は置き換える
                 kept = u
+                for rx, code in domains:
+                    kept = rx.sub(code, kept)
                 for rx, _, code in people:
                     kept = rx.sub(code, kept)
                 return self._hold("URL(許可)", u, kept) if kept != u else u
             return self._hold("URL", u, cb.get("url", u, "URL"))
         text = RE_URL.sub(url, text)
+        for rx, code in domains:
+            text = rx.sub(lambda m, c=code: self._hold("ドメイン", m.group(0), c), text)
+
+        # ログインID（URLを退避した後に行う）
+        for m in RE_LOGIN_ID.finditer(text):
+            cb.get("login_id", m.group("val"), "ID")
+        for val, code in sorted(cb.m.get("login_id", {}).items(), key=lambda x: -len(x[0])):
+            text = re.sub(r"(?<![A-Za-z0-9._@\-])" + re.escape(val) + r"(?![A-Za-z0-9._@\-])",
+                          lambda m, c=code: self._hold("ログインID", m.group(0), c), text)
         text = RE_ZIP.sub(lambda m: self._hold("郵便番号", m.group(0), "〒" + MASK), text)
         text = RE_ADDRESS.sub(lambda m: self._hold("住所", m.group(0), cb.get("address", m.group(0), "住所")), text)
         text = RE_IP.sub(lambda m: self._hold("IP", m.group(0), cb.get("ip", m.group(0), "IP")), text)
@@ -341,6 +372,9 @@ class Masker:
         for rx, _, code in people:
             text = rx.sub(lambda m, c=code: self._hold("人名", m.group(0), c), text)
 
+        # 6) 辞書にない英数字のアカウント名（〜さん）
+        text = RE_ACCOUNT.sub(lambda m: self._hold("アカウント", m.group(1), cb.get("account", m.group(1), "ACCT")), text)
+
         return self._finalize(text)
 
     def suspicious(self, masked):
@@ -350,12 +384,55 @@ class Masker:
         codes = set(self.cb.m.get("person", {}).values())
         return sorted({m.group(0) for m in rx.finditer(masked) if m.group(1) not in codes})
 
+# ── AI用の指示文 ───────────────────────────────────────
+
+PROMPT_TEMPLATE = BASE / "config" / "prompt_template.txt"
+CODE_LABELS = [  # (置換表の種別, 説明)
+    ("person", "人物の仮名"),
+    ("chatwork_aid", "ChatWorkアカウントの仮名"),
+    ("keyword", "会社名・固有名詞の伏せ字"),
+    ("email", "メールアドレスの伏せ字"),
+    ("url", "URLの伏せ字"),
+    ("phone", "電話番号の伏せ字"),
+    ("ip", "IPアドレスの伏せ字"),
+    ("address", "住所の伏せ字"),
+    ("room", "チャットルームの伏せ字"),
+    ("login_id", "ログインIDの伏せ字"),
+    ("account", "アカウント名の伏せ字"),
+    ("domain", "ドメインの伏せ字"),
+]
+
+
+def build_prompt(masked, mapping, masked_name):
+    """マスク済みテキストに実際に出てくる記号だけを列挙した指示文を作る."""
+    def appears(code):
+        return re.search(r"(?<![A-Za-z0-9_@.])" + re.escape(code) + r"(?![A-Za-z0-9_])", masked)
+
+    person_codes = set(mapping.get("person", {}).values())
+    rules = []
+    for cat, label in CODE_LABELS:
+        codes = sorted({c for c in mapping.get(cat, {}).values() if appears(c)},
+                       key=lambda c: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", c)])
+        if cat == "chatwork_aid":
+            codes = [c for c in codes if c not in person_codes]   # 人物と同じ記号は重複させない
+        if codes:
+            rules.append(f"- {'、'.join(codes)} … {label}")
+    if MASK in masked:
+        rules.append(f"- {MASK} … パスワード・ライセンスキー・APIキー・カード番号などを削除した箇所")
+    if not rules:
+        rules.append("- （今回は置換された表記はありません）")
+
+    template = (PROMPT_TEMPLATE.read_text(encoding="utf-8-sig") if PROMPT_TEMPLATE.exists()
+                else "{匿名表記ルール}\n\n---\n（この下に {マスク済みファイル名} の内容を貼り付けてください）\n")
+    return template.replace("{匿名表記ルール}", "\n".join(rules)).replace("{マスク済みファイル名}", masked_name)
+
 # ── 復元 ───────────────────────────────────────────────
 
 def restore(text, mapping):
     pairs = []
     person = mapping.get("person", {})
-    for cat in ("person", "keyword", "email", "url", "phone", "ip", "address", "room"):
+    for cat in ("person", "keyword", "email", "url", "phone", "ip", "address", "room",
+                "login_id", "account", "domain"):
         for orig, code in mapping.get(cat, {}).items():
             pairs.append((code, orig))
     for aid, code in mapping.get("chatwork_aid", {}).items():
@@ -399,7 +476,9 @@ def main():
             sus = mk.suspicious(out)
             f.write("\n■ 要確認（マスクされていない可能性がある人名）\n")
             f.write("\n".join(sus) + "\n" if sus else "なし\n")
-        print(f"マスク済み: {dst}\nレポート : {report}")
+        prompt = src.with_name("prompt.txt")  # 最新の変換に合わせて毎回上書き
+        prompt.write_text(build_prompt(out, mapping, dst.name), encoding="utf-8")
+        print(f"マスク済み: {dst}\n指示文   : {prompt}\nレポート : {report}")
         if sus:
             print(f"要確認 {len(sus)} 件: {', '.join(sus[:10])}")
     else:

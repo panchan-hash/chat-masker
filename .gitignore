@@ -1,10 +1,13 @@
 # 実データ・実名を含むもの（絶対に公開しない）
 *.txt
 !config/allow_domains.example.txt
+!config/prompt_template.txt
+!config/mask_domains.example.txt
 !sample/*.txt
 mapping/
 config/names.csv
 config/keywords.csv
 config/allow_domains.txt
+config/mask_domains.txt
 
 __pycache__/
